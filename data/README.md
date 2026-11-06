@@ -16,3 +16,4 @@ Chronological train/validation/test splits.
 - Also available on Zenodo: search "Development Data Lab judicial"
 - Scale: ~22.4 million case records (district & lower courts)
 - Fields: filing_date, case_type, court_id, district, state, disposal_date, pendency_status
+
