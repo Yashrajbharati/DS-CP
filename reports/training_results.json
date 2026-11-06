@@ -1,0 +1,86 @@
+{
+  "lightgbm": {
+    "model": "LightGBM",
+    "f1": 0.4644383856743748,
+    "roc_auc": 0.8375505415610747,
+    "pr_auc": 0.48180730322808135,
+    "ece": 0.12204160536463551,
+    "accuracy": 0.84089,
+    "best_iteration": 275
+  },
+  "catboost": {
+    "model": "CatBoost",
+    "f1": 0.4581835447330937,
+    "roc_auc": 0.8329679494869683,
+    "pr_auc": 0.47471896832158866,
+    "ece": 0.12624934762309842,
+    "accuracy": 0.84024,
+    "best_iteration": 503
+  },
+  "quantile": {
+    "coverage_90": 0.91335,
+    "coverage_50": 0.48721,
+    "avg_interval_width_months": 26.4627394580831,
+    "median_mae_months": 6.306977201910319
+  },
+  "survival": {
+    "km_median_months": 12.54927726675427,
+    "cox_c_index": 0.5872380833964086,
+    "top_hazard_ratios": {
+      "court_clearance_ratio": 1.9460867416493068,
+      "filing_quarter": 1.0265380393333994,
+      "is_peak_season": 0.9862529595202133,
+      "filing_month": 1.0124633527461093,
+      "state_code": 0.9970515590887201
+    }
+  },
+  "shap_top_features": [
+    {
+      "feature": "court_mean_duration",
+      "mean_abs_shap": 0.8030297987220548
+    },
+    {
+      "feature": "cat_std_duration",
+      "mean_abs_shap": 0.6959846028468271
+    },
+    {
+      "feature": "cat_mean_duration",
+      "mean_abs_shap": 0.5491086036608318
+    },
+    {
+      "feature": "court_median_duration",
+      "mean_abs_shap": 0.2885696704706856
+    },
+    {
+      "feature": "cat_median_duration",
+      "mean_abs_shap": 0.2318362240160399
+    },
+    {
+      "feature": "filing_year",
+      "mean_abs_shap": 0.22352362402966633
+    },
+    {
+      "feature": "filing_month",
+      "mean_abs_shap": 0.21240123176488454
+    },
+    {
+      "feature": "court_monthly_filings",
+      "mean_abs_shap": 0.1013514467885398
+    },
+    {
+      "feature": "court_total_cases",
+      "mean_abs_shap": 0.096047082646388
+    },
+    {
+      "feature": "court_clearance_ratio",
+      "mean_abs_shap": 0.06137218565292563
+    }
+  ],
+  "summary": {
+    "total_runtime_minutes": 2.28,
+    "train_sample_size": 1196000,
+    "val_sample_size": 260000,
+    "test_sample_size": 350000,
+    "best_classifier": "LightGBM"
+  }
+}
