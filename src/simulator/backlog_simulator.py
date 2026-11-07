@@ -84,7 +84,8 @@ def simulate_backlog(backlog_stats: pd.DataFrame,
         scenarios[scenario] = pd.DataFrame(monthly_data)
     
     # Aggregate across categories
-    for scenario_name, df in scenarios.items():
+    for scenario_name in list(scenarios.keys()):
+        df = scenarios[scenario_name]
         total = df.groupby('month').agg({
             'pending': 'sum',
             'new_filings': 'sum', 

@@ -15,9 +15,13 @@ import numpy as np
 import pandas as pd
 import logging
 from pulp import (
-    LpProblem, LpMinimize, LpVariable, LpInteger, 
-    lpSum, value, PULP_CBC_CMD
+    LpProblem, LpMinimize, lpSum, value
 )
+try:
+    from pulp import HiGHS
+    _SOLVER = HiGHS(msg=0)
+except Exception:
+    _SOLVER = None
 
 logger = logging.getLogger(__name__)
 
@@ -118,11 +122,11 @@ def optimize_slot_allocation(backlog_stats: pd.DataFrame,
     prob = LpProblem("JUSTICE_RX_Resource_Allocation", LpMinimize)
     
     # Decision variables: extra slots per category
-    x = {cat: LpVariable(f"slots_{i}", lowBound=0, cat=LpInteger)
+    x = {cat: prob.add_variable(f"slots_{i}", lowBound=0, cat='Integer')
          for i, cat in enumerate(categories)}
     
     # Auxiliary variables for linearization of max(backlog - reduction, 0)
-    residual = {cat: LpVariable(f"residual_{i}", lowBound=0)
+    residual = {cat: prob.add_variable(f"residual_{i}", lowBound=0, cat='Continuous')
                 for i, cat in enumerate(categories)}
     
     # Objective: minimize total residual backlog
@@ -150,8 +154,10 @@ def optimize_slot_allocation(backlog_stats: pd.DataFrame,
         prob += residual[cat] >= current_pending - total_projected_disposals
     
     # Solve
-    solver = PULP_CBC_CMD(msg=0)
-    prob.solve(solver)
+    if _SOLVER is not None:
+        prob.solve(_SOLVER)
+    else:
+        prob.solve()
     
     # Extract results
     results = []

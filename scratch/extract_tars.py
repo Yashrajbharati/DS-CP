@@ -51,3 +51,4 @@ for root, dirs, files in os.walk(base_dir):
         fpath = os.path.join(root, f)
         size_mb = os.path.getsize(fpath) / (1024 * 1024)
         print(f"{sub_indent}{f} ({size_mb:.1f} MB)")
+
