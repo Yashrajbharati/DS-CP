@@ -19,9 +19,10 @@ from pulp import (
 )
 try:
     from pulp import HiGHS
+    import highspy  # noqa: F401 — verify backend is actually available
     _SOLVER = HiGHS(msg=0)
 except Exception:
-    _SOLVER = None
+    _SOLVER = None  # falls back to PuLP default (CBC)
 
 logger = logging.getLogger(__name__)
 
