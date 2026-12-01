@@ -1,78 +1,180 @@
 """
-JUSTICE-RX: Streamlit Dashboard v2.0
+JUSTICE-RX: Streamlit Dashboard v3.0
 ======================================
-Interactive decision-support portal for court administrators.
+Operational court decision-support system for Indian court administrators.
 
-Pages:
-  1. Overview           – Model performance summary
-  2. Court Health       – Court-level backlog & trends (NEW)
-  3. Case Prediction    – Smart risk scorer with auto-populated court data
-  4. Resource Optimizer – Auto-populated from real court data
-  5. Batch Analysis     – Upload CSV or sample from dataset
-  6. Survival Curves    – Kaplan-Meier & Cox PH
-  7. Explainability     – SHAP feature importance & waterfall
-  8. Court Comparison   – Side-by-side radar chart (NEW)
+Navigation:
+  Operational: Overview, Cases, Resources
+  Technical:   Model Metrics, Court Health, Case Prediction, Resource Optimizer,
+               Batch Analysis, Survival Curves, Explainability, Court Comparison
 """
 
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import joblib
+import base64
 import json
 import sys
+from hashlib import pbkdf2_hmac, sha256
+from hmac import compare_digest
+from html import escape
 from pathlib import Path
 from datetime import date
+from math import isfinite
 
 # ── Project paths ───────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+from src.case_store import list_cases, register_case, get_case, update_case_forecast
+from src.prediction import explain_delay, predict_case, ForecastResult, MODEL_VERSION
+from src.resource_allocation import allocate_resources
+from src.resource_store import (
+    list_resources, reset_demo_courts, set_resource_counts, RESOURCE_LABELS, close_case,
+)
+from src.demo_filing import create_sample_filing
+from src.pdf_extractor import validate_pdf, extract_pages, extract_fields, ocr_available
 
-from src.optimizer.resource_optimizer import optimize_slot_allocation
-from src.simulator.backlog_simulator import simulate_backlog, compare_scenarios
-
-MODELS_DIR = PROJECT_ROOT / "models"
-REPORTS_DIR = PROJECT_ROOT / "reports"
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
-SPLITS_DIR = PROJECT_ROOT / "data" / "splits"
 
-FEATURE_COLS = [
-    'state_code', 'dist_code', 'court_no', 'type_name',
-    'filing_year', 'filing_month', 'filing_quarter', 'filing_day_of_week',
-    'month_sin', 'month_cos', 'dow_sin', 'dow_cos', 'is_peak_season',
-    'court_monthly_filings', 'court_pending_load', 'court_clearance_ratio',
-    'court_total_cases', 'court_median_duration', 'court_mean_duration',
-    'cat_median_duration', 'cat_mean_duration', 'cat_std_duration'
-]
-
-ACTIONABLE_FEATURES = {
-    'court_monthly_filings', 'court_pending_load', 'court_clearance_ratio',
-    'court_total_cases',
-}
 
 # ── Page config ─────────────────────────────────────────────
 st.set_page_config(
     page_title="JUSTICE-RX",
-    page_icon="⚖️",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
+workspace = components.declare_component("justice_workspace", path=str(PROJECT_ROOT / "frontend" / "dist"))
+
 st.markdown("""
 <style>
-    .main-header {font-size:2.5rem; font-weight:bold; color:#1E3A5F;}
-    .risk-high {color:#e74c3c; font-weight:bold; font-size:1.2em;}
-    .risk-moderate {color:#f39c12; font-weight:bold; font-size:1.2em;}
-    .risk-low {color:#27ae60; font-weight:bold; font-size:1.2em;}
-    .stMetric > div {background:#f8f9fa; border-radius:8px; padding:8px;}
-    .disclaimer {font-size:0.85em; color:#888; padding:16px 0 0;}
+    :root {--ink:#172F3C;--teal:#14575B;--paper:#F6F6F2;--line:#D7DEDA}
+    [data-testid="stAppViewContainer"],[data-testid="stApp"] {background:var(--paper);color:var(--ink)}
+    .stApp,.stApp :is(h1,h2,h3,p,label,button,input,select,table) {font-family:"Segoe UI",Arial,sans-serif}
+    .block-container {max-width:1400px;padding-top:3.6rem}
+    section[data-testid="stSidebar"] {background:var(--ink);color:white}
+    section[data-testid="stSidebar"] :is(p,label,summary,small) {color:white!important}
+    section[data-testid="stSidebar"] button p {color:var(--ink)!important}
+    section[data-testid="stSidebar"] [role="radiogroup"] label {padding:7px 12px;border-radius:7px}
+    section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {background:var(--teal);box-shadow:inset 3px 0 #aacac8}
+    [data-testid="stSelectbox"] [data-baseweb="select"]>div {border-color:#7b999b;color:var(--teal)}
+    .stApp button[kind^="primary"] {background:var(--teal);border-color:var(--teal);color:white}
+    .stApp button[kind^="primary"]:hover {background:#10484b;color:white}
+    .stApp button:focus-visible {outline:3px solid #466B91;outline-offset:2px}
+    .stTabs [role="tab"][aria-selected="true"] {color:var(--teal);font-weight:700}
+    .stTabs [data-baseweb="tab-highlight"] {background:var(--teal)}
+    .page-header,.record-title {font-size:1.8rem;font-weight:680;line-height:1.2;color:var(--ink)}
+    .record-title,.record-type {overflow-wrap:anywhere}
+    .record-type {font-size:1.15rem;font-weight:550}
+    .section-header {font-size:1.2rem;font-weight:650;padding:8px 0;border-bottom:1px solid var(--line)}
+    .page-desc,.empty-hint {color:#526169}
+    .divider {border-bottom:1px solid var(--line);margin:4px 0}
+    .empty-state,.case-row,[data-testid="stForm"] {background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px}
+    .blocked-row {background:#FFF1D6;color:#865400}
+    .stage-badge,.resource-type-badge {display:inline-block;background:#eaf0f4;color:#354f62;border-radius:5px;padding:2px 7px;font-size:.8rem;font-weight:600}
+    .empty-text {font-weight:650}.empty-icon:empty {display:none}
+    .filing-steps {
+        display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;
+        list-style:none;padding:0!important;margin:4px 0 12px!important;
+    }
+    .filing-steps li {
+        display:flex;align-items:center;gap:10px;margin:0;padding:12px;
+        border:1px solid var(--line);border-radius:12px;background:#fff;color:#465a64;
+        font-size:.9rem;font-weight:600;
+    }
+    .filing-steps b {
+        display:grid;place-items:center;flex:0 0 28px;height:28px;border-radius:50%;
+        background:#edf2f0;color:#355658;font-size:.82rem;
+    }
+    .filing-steps [aria-current] {background:#e1f0eb;border-color:#739c91;color:#12484c}
+    .filing-steps [aria-current] b {background:#14575b;color:#fff}
+    .filing-steps .step-done b {background:#daeee4;color:#216343}
+    .st-key-filing_intake {
+        background:#fff;border:1px solid var(--line);border-radius:16px;
+        padding:clamp(14px,2vw,26px);box-shadow:0 5px 18px #172f3c0b;
+    }
+    .intake-heading {display:flex;align-items:center;gap:14px}
+    .intake-heading h2 {margin:0;padding:0;font-size:clamp(1.25rem,2vw,1.65rem)}
+    .intake-heading p {margin:3px 0 0;color:#465a64;font-size:.93rem}
+    .intake-pdf {
+        display:grid;place-items:center;flex:0 0 46px;height:52px;border-radius:9px;
+        background:#14575b;color:#fff;font-size:.72rem;font-weight:750;letter-spacing:.06em;
+    }
+    .st-key-filing_intake [data-testid="stFileUploaderDropzone"] {
+        min-height:116px;padding:16px;background:#f1f8f5;
+        border:1px dashed #6c9790;border-radius:12px;
+    }
+    .st-key-filing_intake [data-testid="stFileUploaderDropzone"]:is(:hover,:focus-within) {
+        background:#e4f3ed;border-color:#14575b;
+    }
+    .st-key-filing_intake [data-testid="stFileUploaderDropzone"] button {
+        background:#14575b;color:#fff;border-color:#14575b;font-weight:650;
+    }
+    .st-key-filing_intake [data-testid="stFileUploaderDropzone"] button:hover {background:#103f42}
+    .st-key-filing_intake [data-testid="stFileUploaderDropzone"] button:focus-visible {
+        outline:2px solid #14575b;outline-offset:3px;
+    }
+    .intake-options {
+        padding:14px;background:#f6f6f2;border-radius:12px;border:1px solid var(--line);
+    }
+    .intake-options h3 {margin:0;padding:0;font-size:1rem}
+    @media (max-width:600px) {
+        .filing-steps {gap:5px}
+        .filing-steps li {flex-direction:column;text-align:center;padding:8px 3px;font-size:.78rem}
+    }
+.court-banner{background-color:#172F3C;background-size:cover;background-position:center;border-radius:14px;padding:28px clamp(18px,3vw,42px)}
+.court-banner h1{color:#fff;margin:0;padding:0;font-size:clamp(1.8rem,3vw,2.6rem)}
+.record-title{font-size:clamp(1.6rem,3vw,2.3rem);margin-bottom:3px}
+[data-testid="stMain"] [data-testid="stCaptionContainer"] p,.page-desc,.empty-hint{color:#465A64}
+[data-testid="stMain"] [data-testid="stMetricValue"]{color:#466B91}
+.court-banner{position:relative;overflow:hidden;isolation:isolate;border-radius:18px 18px 6px 6px;min-height:145px;display:flex;align-items:flex-end;border-bottom:4px solid #bc9a66;box-shadow:0 7px 24px #142e3417}
+.court-banner h1,.record-title{font-family:Georgia,serif;font-weight:500;letter-spacing:-.045em}
+.court-banner h1{font-size:clamp(2.5rem,5vw,4.3rem);line-height:1.05}
+section[data-testid="stSidebar"]{background:#102f35;border-right:5px solid #bfa477}
+section[data-testid="stSidebar"] [role="radiogroup"] label{margin:3px 0;padding:10px 15px}
+[data-testid="stMain"] [data-testid="stMetric"]{background:#fff;border:1px solid #cedbd6;border-top:3px solid #26716b;border-radius:12px;padding:14px 18px}
+[data-testid="stMain"] [data-testid="stExpander"]{background:#fff;border-radius:12px}
+.record-title{font-size:clamp(2.1rem,4vw,3.3rem);color:#143d41}
+@media(max-width:640px){.court-banner{min-height:100px;padding:17px}}
+    .resource-card {
+        background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px;
+    }
+    .resource-card h3 {font-size:1rem;margin:0;padding:0}
+    .resource-card p {margin:8px 0;color:#465a64}
+    .resource-card strong {font-size:1.35rem;color:var(--teal)}
+    .resource-card progress {display:block;width:100%;height:9px;accent-color:var(--teal)}
 </style>
 """, unsafe_allow_html=True)
 
 
 # ============================================================
+# Single administrator account for the faculty demo.
+def authenticate():
+    username = st.session_state["login_name"]
+    password = st.session_state.pop("login_password", "")
+    digest = pbkdf2_hmac("sha256", password.encode(), bytes.fromhex("db6c26c656955a2110d8e32c859cdb28"), 600000)
+    accepted = compare_digest(digest, bytes.fromhex("a636092dcb9dbe50b732ce402436236b6845ee9f393ff95e8de1590038487761")) and username == "administrator1"
+    st.session_state["authenticated"] = accepted
+    st.session_state["login_failed"] = not accepted
+
+
+if not st.session_state.get("authenticated"):
+    with st.container(width=420):
+        st.title("JUSTICE-RX")
+        with st.form("administrator_login"):
+            st.subheader("Administrator sign-in")
+            st.text_input("Username", key="login_name", autocomplete="username")
+            st.text_input("Password", type="password", key="login_password", autocomplete="current-password")
+            st.form_submit_button("Sign in", type="primary", on_click=authenticate)
+        if st.session_state.get("login_failed"):
+            st.error("Incorrect username or password.")
+    st.stop()
+
+st.sidebar.button("Sign out", on_click=st.session_state.clear)
+
 # DATA & MODEL LOADERS
 # ============================================================
 @st.cache_data
@@ -89,16 +191,6 @@ def load_court_stats():
     return pd.read_parquet(p) if p.exists() else pd.DataFrame()
 
 @st.cache_data
-def load_court_type_stats():
-    p = PROCESSED_DIR / "court_type_stats.parquet"
-    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
-
-@st.cache_data
-def load_court_yearly_stats():
-    p = PROCESSED_DIR / "court_yearly_stats.parquet"
-    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
-
-@st.cache_data
 def load_type_lookup():
     p = PROCESSED_DIR / "type_name_lookup.json"
     if p.exists():
@@ -106,128 +198,39 @@ def load_type_lookup():
             return json.load(f)
     return {}
 
-@st.cache_resource
-def load_classifier():
-    p = MODELS_DIR / 'lightgbm_delay_classifier.pkl'
-    return joblib.load(p) if p.exists() else None
-
-@st.cache_resource
-def load_catboost():
-    try:
-        from catboost import CatBoostClassifier
-        p = MODELS_DIR / 'catboost_delay_classifier.cbm'
-        if p.exists():
-            m = CatBoostClassifier()
-            m.load_model(str(p))
-            return m
-    except Exception:
-        pass
-    return None
-
-@st.cache_resource
-def load_quantile_models():
-    models = {}
-    for a in [0.05, 0.25, 0.50, 0.75, 0.95]:
-        p = MODELS_DIR / f'quantile_q{a:.2f}.pkl'
-        if p.exists():
-            models[a] = joblib.load(p)
-    return models if models else None
-
-@st.cache_resource
-def load_km_models():
-    o, bt = None, None
-    p1 = MODELS_DIR / 'kaplan_meier_overall.pkl'
-    p2 = MODELS_DIR / 'kaplan_meier_by_type.pkl'
-    if p1.exists(): o = joblib.load(p1)
-    if p2.exists(): bt = joblib.load(p2)
-    return o, bt
-
-@st.cache_resource
-def load_cox_model():
-    p = MODELS_DIR / 'cox_ph_model.pkl'
-    return joblib.load(p) if p.exists() else None
-
-@st.cache_resource
-def load_shap_data():
-    sv = MODELS_DIR / 'shap_values.pkl'
-    xs = MODELS_DIR / 'shap_X_sample.pkl'
-    if sv.exists() and xs.exists():
-        return joblib.load(sv), joblib.load(xs)
-    return None, None
-
-@st.cache_data
-def load_training_results():
-    p = REPORTS_DIR / 'training_results.json'
-    if p.exists():
-        with open(p) as f:
-            return json.load(f)
-    return None
-
-@st.cache_data
-def load_shap_importance():
-    p = REPORTS_DIR / 'shap_feature_importance.csv'
-    return pd.read_csv(p) if p.exists() else None
-
-@st.cache_data
-def load_sample_data():
-    import pyarrow.parquet as pq
-    p = SPLITS_DIR / 'val.parquet'
-    if p.exists():
-        pf = pq.ParquetFile(p)
-        return pf.read_row_group(0).to_pandas()
-    return None
-
-
-def risk_badge(score):
-    if score >= 0.7:
-        return f'<span class="risk-high">🔴 HIGH RISK ({score*100:.1f}%)</span>'
-    elif score >= 0.4:
-        return f'<span class="risk-moderate">🟡 MODERATE RISK ({score*100:.1f}%)</span>'
-    else:
-        return f'<span class="risk-low">🟢 LOW RISK ({score*100:.1f}%)</span>'
 
 
 # ============================================================
 # SHARED: COURT SELECTOR WIDGET
 # ============================================================
-def court_selector(key_prefix="cs", show_all_option=True):
-    """Render State→District→Court cascading dropdowns. Returns (state_code, dist_code, court_no)."""
-    hier = load_court_hierarchy()
-    if not hier["states"]:
-        st.warning("⚠️ Court hierarchy not found. Run `python src/precompute_court_stats.py` first.")
-        return None, None, None
+@st.cache_data
+def court_case_type_labels(state_code, dist_code, court_no):
+    path = PROCESSED_DIR / "court_type_stats.parquet"
+    if not path.exists():
+        return {}
+    rows = pd.read_parquet(path, filters=[
+        ("state_code", "=", int(state_code)),
+        ("dist_code", "=", int(dist_code)),
+        ("court_no", "=", int(court_no)),
+    ], columns=["type_name", "type_name_s"])
+    return {str(float(code)): name for code, name in rows.itertuples(index=False, name=None)
+            if isinstance(name, str) and name.strip()}
 
-    states = hier["states"]
-    state_options = {v: k for k, v in sorted(states.items(), key=lambda x: x[1])}
-    selected_state_name = st.selectbox("🏛️ State", sorted(state_options.keys()), key=f"{key_prefix}_state")
-    state_code = state_options[selected_state_name]
 
-    dist_dict = hier["districts"].get(state_code, {})
-    if not dist_dict:
-        st.info("No districts found for this state.")
-        return int(state_code), None, None
-    dist_options = {v: k for k, v in sorted(dist_dict.items(), key=lambda x: x[1]) if v}
-    if not dist_options:
-        dist_options = {f"District {k}": k for k in dist_dict.keys()}
-    selected_dist_name = st.selectbox("📍 District", sorted(dist_options.keys()), key=f"{key_prefix}_dist")
-    dist_code = dist_options[selected_dist_name]
+PUNE_COURTS = {"Civil Court Pune (#02)": 2, "District and Sessions Court Pune (#01)": 1}
 
-    court_dict = hier["courts"].get(state_code, {}).get(dist_code, {})
-    if not court_dict:
-        st.info("No courts found for this district.")
-        return int(state_code), int(dist_code), None
 
-    court_options = {}
-    if show_all_option:
-        court_options["📊 All Courts in District"] = "__ALL__"
-    for k, v in sorted(court_dict.items(), key=lambda x: x[0]):
-        label = f"{v} (Court #{k})" if v else f"Court #{k}"
-        court_options[label] = k
+def court_selector(key_prefix):
+    """Select one of the two Pune courts used by the prototype."""
 
-    selected_court_label = st.selectbox("⚖️ Court", list(court_options.keys()), key=f"{key_prefix}_court")
-    court_no = court_options[selected_court_label]
-
-    return int(state_code), int(dist_code), court_no
+    key = f"{key_prefix}_court"
+    previous = st.session_state.get("prototype_court")
+    if st.session_state.get(key) not in PUNE_COURTS and previous in PUNE_COURTS:
+        st.session_state[key] = previous
+    label = st.selectbox("Court", list(PUNE_COURTS), key=key)
+    st.session_state["prototype_court"] = label
+    st.caption("Pune, Maharashtra")
+    return 1, 25, str(PUNE_COURTS[label])
 
 
 def get_court_data(state_code, dist_code, court_no):
@@ -260,866 +263,706 @@ def get_court_data(state_code, dist_code, court_no):
     return result.iloc[0]
 
 
-def get_court_type_data(state_code, dist_code, court_no):
-    """Get per-type stats for selected court."""
-    cts = load_court_type_stats()
-    if cts.empty:
-        return pd.DataFrame()
-    mask = (cts["state_code"] == state_code) & (cts["dist_code"] == dist_code)
-    if court_no != "__ALL__":
-        mask = mask & (cts["court_no"] == int(court_no))
-    result = cts[mask].copy()
-    if court_no == "__ALL__" and not result.empty:
-        result = result.groupby(["type_name", "type_name_s"]).agg({
-            "total_cases": "sum", "resolved_count": "sum", "pending_count": "sum",
-            "delayed_count": "sum", "avg_duration_months": "mean",
-            "avg_monthly_disposals": "sum", "months_to_clear": "mean",
-        }).reset_index()
-        result["delay_rate"] = result["delayed_count"] / result["resolved_count"].clip(lower=1)
-    return result.sort_values("pending_count", ascending=False)
+# ============================================================
+# HELPER: render case detail + forecast
+# ============================================================
+@st.cache_data
+def filing_forecast(court, case_type, filed, model_version):
+    return predict_case(court[0], court[1], int(court[2]), case_type, filed)
 
 
-def get_court_yearly_data(state_code, dist_code, court_no):
-    """Get yearly trends for selected court."""
-    cys = load_court_yearly_stats()
-    if cys.empty:
-        return pd.DataFrame()
-    mask = (cys["state_code"] == state_code) & (cys["dist_code"] == dist_code)
-    if court_no != "__ALL__":
-        mask = mask & (cys["court_no"] == int(court_no))
-    result = cys[mask].copy()
-    if court_no == "__ALL__" and not result.empty:
-        result = result.groupby("filing_year").agg({
-            "filings_count": "sum", "resolved_count": "sum", "pending_count": "sum",
-            "avg_duration_months": "mean",
-        }).reset_index()
-        result["clearance_ratio"] = result["resolved_count"] / result["filings_count"].clip(lower=1)
-    return result.sort_values("filing_year")
+def case_forecast(case_data, court):
+    stored = case_data.get("forecast_json")
+    closed = case_data["stage"] == "disposed"
+    if stored and (closed or case_data.get("forecast_model_version") == MODEL_VERSION):
+        try:
+            return ForecastResult.from_json(stored)
+        except (ValueError, TypeError):
+            pass
+    if closed:
+        return None
+    forecast = filing_forecast(court, case_data["case_type"], date.fromisoformat(case_data["filing_date"]), MODEL_VERSION)
+    update_case_forecast(case_data["id"], forecast_json=forecast.to_json(), model_version=forecast.model_version)
+    return forecast
+
+
+def case_cohort(court, case_type):
+    try:
+        row = historical_evidence().loc[(int(court[2]), float(case_type))]
+        return {"resolved": int(row.resolved), "delayed": int(row.delayed),
+                "median": round(float(row.median_months), 1)} if row.resolved else None
+    except (KeyError, ValueError, TypeError, IndexError):
+        return None
+
+
+def _render_forecast(forecast: ForecastResult, generated_at: str | None, key, cohort, inputs):
+    """Render a forecast result with styled visuals."""
+    if not forecast.available:
+        st.markdown(
+            '<div class="empty-state">'
+            '<div class="empty-icon"></div>'
+            f'<div class="empty-text">Forecast unavailable</div>'
+            f'<div class="empty-hint">{escape(forecast.unavailable_reason or "No estimate is available.")}</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        if cohort:
+            st.write(f"Historical comparison: {cohort['resolved']:,} resolved cases of this type at this court had a median duration of {cohort['median']} months.")
+        return
+
+    duration, comparison = st.columns([1, 2], vertical_alignment="center")
+    if forecast.median_months is not None:
+        duration.metric("Estimated time to close", f"{forecast.median_months} months")
+        duration.caption("From the filing date")
+    comparison.write(f"Estimated chance of taking more than two years: **{forecast.delay_probability:.1%}**.")
+    if cohort:
+        comparison.write(f"Of {cohort['resolved']:,} similar closed cases at this court, "
+                         f"{cohort['delayed']:,} took more than two years.")
+    else:
+        comparison.caption("No comparable closed cases are available for this court and case type.")
+    with st.expander("Forecast charts"):
+        workspace(view="forecast", key=f"forecast_panel_{key}", result=json.loads(forecast.to_json()), cohort=cohort, default=None)
+    if forecast.median_months is None:
+        st.info("The duration interval is unavailable. The delay-risk score is shown above.")
+    with st.expander("What influenced the delay estimate?"):
+        st.write("The model uses past case patterns to estimate the chance that this filing takes more than two years.")
+        if st.checkbox("Show the three main factors", key=f"explain_{key}"):
+            factors = explain_delay(*inputs, forecast.delay_probability)
+            labels = {
+                "Court mean duration": "Average time cases took at this court",
+                "Court median duration": "Middle case duration at this court",
+                "Historical duration feature for this case type": "Middle duration for this case type",
+                "Average historical duration for this case type": "Average duration for this case type",
+                "Estimated variation in case-type duration": "How much durations varied for this case type",
+                "Court pending caseload": "Number of pending cases at this court",
+                "Court clearance ratio": "Cases resolved compared with cases filed",
+                "Court filing volume": "Number of filings per month at this court",
+                "Court total cases": "Total cases recorded at this court",
+                "Case-type code": "Type of case",
+                "Court identifier": "Court handling the filing",
+                "District identifier": "District handling the filing",
+                "State code": "State handling the filing",
+                "Filing day of week": "Day of the week the case was filed",
+                "Month sin": "Time of year the case was filed",
+                "Month cos": "Time of year the case was filed",
+                "Dow sin": "Day of the week the case was filed",
+                "Dow cos": "Day of the week the case was filed",
+                "Is peak season": "Whether the case was filed in a busy season",
+            }
+            if factors:
+                for factor in factors:
+                    label = labels.get(factor["Factor"], factor["Factor"])
+                    effect = "Higher estimated chance of delay" if factor["Influence"] == "Raised risk" else "Lower estimated chance of delay"
+                    st.markdown(f"- **{label}** — {effect}")
+                st.caption("These factors help explain the model's estimate. Several can push the estimate in opposite directions.")
+            else:
+                st.info("A breakdown is unavailable for this saved estimate.")
+    st.caption("Use this estimate for planning. The actual case duration may differ.")
+    with st.expander("Model details and limitations"):
+        st.write("The model uses records from 2010–2018. Some historical summaries include outcomes that "
+                 "would only have been known after a case was filed. This can make the model appear more "
+                 "accurate in testing than it would be for new filings.")
+        if generated_at:
+            st.caption(f"Generated {generated_at[:19]} · Model {forecast.model_version}")
+
 
 
 # ============================================================
 # SIDEBAR
 # ============================================================
-st.sidebar.markdown("# ⚖️ JUSTICE-RX")
-st.sidebar.markdown("*Court Decision Support System*")
-st.sidebar.markdown("---")
-
-page = st.sidebar.radio(
-    "Navigate to:",
-    ["🏠 Overview",
-     "🏛️ Court Health",
-     "🎯 Case Prediction",
-     "💊 Resource Optimizer",
-     "📊 Batch Analysis",
-     "📈 Survival Curves",
-     "🔍 Explainability",
-     "📋 Court Comparison"]
-)
+st.sidebar.markdown('<div style="color:white;font-size:24px;font-weight:700">Justice-RX</div>'
+                    '<div style="color:#b6d5ce;margin-bottom:18px">Court administration</div>',
+                    unsafe_allow_html=True)
 
 
-# ============================================================
-# PAGE 1: OVERVIEW
-# ============================================================
-if page == "🏠 Overview":
-    st.markdown("# ⚖️ JUSTICE-RX Dashboard")
-    st.markdown("### Explainable Court Case Duration Forecasting & Prescriptive Backlog Resource Allocation")
-    st.markdown("---")
+@st.cache_data
+def historical_evidence():
+    path = PROJECT_ROOT / "data" / "pune_historical_evidence.csv"
+    if not path.exists():
+        return pd.DataFrame()
+    return pd.read_csv(path).set_index(["court_no", "type_name"])
 
-    results = load_training_results()
 
-    if results:
-        st.markdown("## 📊 Model Performance Summary")
-        col1, col2, col3, col4 = st.columns(4)
-        lgb_r = results.get('lightgbm', {})
-        cb_r = results.get('catboost', {})
-        q_r = results.get('quantile', {})
-        s_r = results.get('survival', {})
+def filing_steps(active):
+    labels = ("Upload PDF", "Review fields", "View registered case")
+    steps = []
+    for i, label in enumerate(labels, 1):
+        marker = str(i)
+        attributes = ""
+        if i == active:
+            attributes = ' aria-current="step"'
+        elif i < active:
+            attributes = ' class="step-done"'
+            marker = "✓"
+        steps.append(f'<li{attributes}><b aria-hidden="true">{marker}</b>{label}</li>')
+    return f'<ol class="filing-steps" aria-label="Filing progress">{"".join(steps)}</ol>'
 
-        with col1:
-            st.metric("LightGBM ROC-AUC", f"{lgb_r.get('roc_auc', 0):.4f}")
-            st.metric("LightGBM F1", f"{lgb_r.get('f1', 0):.4f}")
-        with col2:
-            st.metric("CatBoost ROC-AUC", f"{cb_r.get('roc_auc', 0):.4f}")
-            st.metric("CatBoost F1", f"{cb_r.get('f1', 0):.4f}")
-        with col3:
-            st.metric("90% Coverage", f"{q_r.get('coverage_90', 0)*100:.1f}%")
-            st.metric("Median MAE", f"{q_r.get('median_mae_months', 0):.2f} mo")
-        with col4:
-            st.metric("KM Median Survival", f"{s_r.get('km_median_months', 0):.1f} mo")
-            st.metric("Cox C-Index", f"{s_r.get('cox_c_index', 0):.4f}")
 
-        st.markdown("---")
 
-        st.markdown("## 🏆 Classifier Comparison")
-        comp_data = pd.DataFrame({
-            'Metric': ['ROC-AUC', 'PR-AUC', 'F1-Score', 'Accuracy'],
-            'LightGBM': [lgb_r.get('roc_auc',0), lgb_r.get('pr_auc',0), lgb_r.get('f1',0), lgb_r.get('accuracy',0)],
-            'CatBoost': [cb_r.get('roc_auc',0), cb_r.get('pr_auc',0), cb_r.get('f1',0), cb_r.get('accuracy',0)],
-        })
-        fig = go.Figure()
-        fig.add_trace(go.Bar(name='LightGBM', x=comp_data['Metric'], y=comp_data['LightGBM'], marker_color='#3498db'))
-        fig.add_trace(go.Bar(name='CatBoost', x=comp_data['Metric'], y=comp_data['CatBoost'], marker_color='#e67e22'))
-        fig.update_layout(barmode='group', yaxis_range=[0, 1], title='Classifier Performance', height=400)
-        st.plotly_chart(fig, use_container_width=True)
+def ongoing_cases(court):
+    return [case for case in list_cases(*court) if case["stage"] not in ("disposed", "transferred")]
 
-        summary = results.get('summary', {})
-        st.markdown("## ⚙️ Training Pipeline Metadata")
-        mc = st.columns(4)
-        with mc[0]: st.metric("Train Samples", f"{summary.get('train_sample_size', 0):,}")
-        with mc[1]: st.metric("Val Samples", f"{summary.get('val_sample_size', 0):,}")
-        with mc[2]: st.metric("Test Samples", f"{summary.get('test_sample_size', 0):,}")
-        with mc[3]: st.metric("Training Time", f"{summary.get('total_runtime_minutes', 0):.1f} min")
+
+def show_filing(case_data, court, case_types):
+    cid = case_data["id"]
+    case_type = case_types.get(case_data["case_type"], case_data["case_type"])
+    st.markdown(f'<h2 class="record-title">{escape(case_data["filing_reference"])}</h2>'
+                f'<div class="record-type">{escape(str(case_type))}</div>', unsafe_allow_html=True)
+    status = {"disposed": "Closed", "transferred": "Transferred"}.get(case_data["stage"], "Ongoing")
+    st.caption(f"Filed {case_data['filing_date']} · {status}")
+    for label, field in (("CNR", "cnr"), ("Local intake reference", "intake_reference")):
+        if case_data.get(field):
+            st.caption(f"{label}: {case_data[field]}")
+    st.subheader("Duration forecast and historical evidence")
+    forecast = case_forecast(case_data, court)
+    if forecast is None:
+        st.info("No original forecast was recorded for this filing.")
     else:
-        st.warning("⚠️ Training results not found. Run `python src/models/train_all.py` first.")
+        inputs = (*court, case_data["case_type"], date.fromisoformat(case_data["filing_date"]))
+        _render_forecast(forecast, forecast.generated_at, cid, case_cohort(court, case_data["case_type"]), inputs)
+    if case_data["stage"] not in ("disposed", "transferred"):
+        with st.expander("Close case"):
+            st.caption("Closing moves this case to Solved Cases and makes its resources available for other cases.")
+            if st.button("Close case", key=f"dispose_{cid}"):
+                close_case(cid)
+                return_to_filings("_".join(map(str, court)), "Solved Cases")
+                st.rerun()
 
 
-# ============================================================
-# PAGE 2: COURT HEALTH DASHBOARD (NEW)
-# ============================================================
-elif page == "🏛️ Court Health":
-    st.markdown("# 🏛️ Court Health Dashboard")
-    st.markdown("Select any court in India to view its backlog, case mix, and performance trends.")
-    st.markdown("---")
+pages = ["Overview", "Cases", "Resources"]
+if "workspace_destination" in st.session_state:
+    st.session_state["main_nav"] = st.session_state.pop("workspace_destination")
+if st.session_state.get("main_nav") not in pages:
+    st.session_state["main_nav"] = "Overview"
+page = st.sidebar.radio("Workspace", pages, key="main_nav")
 
-    sel_col1, sel_col2, sel_col3 = st.columns(3)
-    with sel_col1:
-        hier = load_court_hierarchy()
-        states = hier.get("states", {})
-        state_options = {v: k for k, v in sorted(states.items(), key=lambda x: x[1])}
-        selected_state_name = st.selectbox("🏛️ State", sorted(state_options.keys()), key="ch_state")
-        state_code = int(state_options[selected_state_name])
-    with sel_col2:
-        dist_dict = hier.get("districts", {}).get(state_options[selected_state_name], {})
-        dist_options = {}
-        for k, v in sorted(dist_dict.items(), key=lambda x: x[1]):
-            label = v if v else f"District {k}"
-            dist_options[label] = k
-        selected_dist_name = st.selectbox("📍 District", sorted(dist_options.keys()), key="ch_dist") if dist_options else None
-        dist_code = int(dist_options[selected_dist_name]) if selected_dist_name else None
-    with sel_col3:
-        if dist_code is not None:
-            sc_str = state_options[selected_state_name]
-            dc_str = dist_options[selected_dist_name]
-            court_dict = hier.get("courts", {}).get(sc_str, {}).get(dc_str, {})
-            court_options = {"📊 All Courts in District": "__ALL__"}
-            for k, v in sorted(court_dict.items()):
-                court_options[f"{v} (#{k})" if v else f"Court #{k}"] = k
-            selected_court_label = st.selectbox("⚖️ Court", list(court_options.keys()), key="ch_court")
-            court_no = court_options[selected_court_label]
-        else:
-            court_no = None
+def open_filing(court_key, case_id):
+    st.session_state[f"registered_case_{court_key}"] = case_id
+    st.session_state.pop(f"review_registered_{court_key}", None)
 
-    if dist_code is not None and court_no is not None:
-        court_data = get_court_data(state_code, dist_code, court_no)
-        type_data = get_court_type_data(state_code, dist_code, court_no)
-        yearly_data = get_court_yearly_data(state_code, dist_code, court_no)
 
-        if court_data is not None:
-            # ── Headline Metrics ──
-            st.markdown("---")
-            st.markdown("### 📊 Key Metrics")
-            m1, m2, m3, m4, m5 = st.columns(5)
-            with m1: st.metric("Total Cases", f"{int(court_data['total_cases']):,}")
-            with m2: st.metric("Pending Cases", f"{int(court_data['pending_count']):,}")
-            with m3: st.metric("Delay Rate", f"{court_data['delay_rate']*100:.1f}%")
-            with m4: st.metric("Avg Duration", f"{court_data['avg_duration_months']:.1f} mo")
-            with m5: st.metric("Clearance Ratio", f"{court_data['clearance_ratio']:.2f}")
+def return_to_filings(court_key, section):
+    st.session_state.pop(f"registered_case_{court_key}", None)
+    st.session_state.pop(f"review_registered_{court_key}", None)
+    st.session_state.pop(f"extracted_pdf_{court_key}", None)
+    st.session_state[f"filings_section_{court_key}"] = section
 
-            # ── Case Type Breakdown ──
-            if not type_data.empty:
-                st.markdown("---")
-                st.markdown("### 📋 Case Type Breakdown")
-                top_types = type_data.head(15)
-                if len(top_types) > 0:
-                    fig_types = px.bar(
-                        top_types, y="type_name_s", x="pending_count",
-                        orientation="h", color="delay_rate",
-                        color_continuous_scale="RdYlGn_r",
-                        labels={"type_name_s": "Case Type", "pending_count": "Pending Cases", "delay_rate": "Delay Rate"},
-                        title="Pending Cases by Type (colored by delay rate)",
-                        hover_data=["total_cases", "resolved_count", "avg_duration_months"]
+
+def update_resource_quantity(court, kind, field, previous):
+    target = st.session_state[field]
+    if target == previous:
+        return
+    try:
+        set_resource_counts(*court, {kind: target}, expected_counts={kind: previous}, protect_bookings=False)
+    except ValueError as error:
+        st.session_state[f"quantity_error_{court}"] = str(error)
+    else:
+        st.session_state[f"quantity_updated_{court}"] = True
+
+
+def render_court_allocation(court, cases, resources):
+    st.subheader("Resources by ongoing case")
+    if not cases:
+        st.info("Register a case at this court to see its assigned resources.")
+        return
+    st.caption("Each named resource is assigned once. Longer estimated cases get priority for extra resources.")
+    by_id = {case["id"]: case for case in cases}
+    durations = {}
+    for cid, case in by_id.items():
+        forecast = case_forecast(case, court)
+        months = forecast.median_months if forecast and forecast.available else None
+        durations[cid] = months if months is not None and isfinite(months) and months >= 0 else None
+
+    allocations = allocate_resources(durations, resources)
+    shortest = min((months for months in durations.values() if months is not None), default=None)
+    for cid, assigned in allocations.items():
+        months = durations[cid]
+        with st.container(border=True):
+            st.subheader(by_id[cid]["filing_reference"])
+            if months is not None:
+                st.caption(f"Estimated duration · {months:g} months")
+            if assigned:
+                st.markdown("**Assigned resources**")
+                for resource in assigned:
+                    st.text(resource["resource_name"])
+            else:
+                st.info("No resources assigned at the current quantities.")
+            if assigned and months is not None and shortest is not None and months > shortest:
+                st.caption("The forecast indicates this case will take longer, so it gets priority for extra resources.")
+            elif months is None:
+                st.caption("No duration estimate is available. This case stays eligible for a resource.")
+
+
+def reset_workspace():
+    reset_demo_courts()
+    for key in list(st.session_state):
+        if key != "authenticated":
+            del st.session_state[key]
+    st.session_state["reset_notice"] = True
+
+
+with st.sidebar.expander("Reset demo workspace"):
+    st.write("Erase all active and solved filings, saved forecasts and resource edits at both Pune courts. Each court starts with one clerk, one courtroom and one hearing session.")
+    confirmed = st.checkbox("I want to erase both courts’ demo data", key="reset_confirmed")
+    st.button("Reset both demo courts", disabled=not confirmed, on_click=reset_workspace)
+
+if st.session_state.pop("reset_notice", False):
+    st.success("Demo reset. Both Pune courts are ready for new filings.")
+
+def render_banner(title):
+    header_image = PROJECT_ROOT / "frontend" / "court-header.jpg"
+    banner = ""
+    if header_image.is_file():
+        photo = base64.b64encode(header_image.read_bytes()).decode("ascii")
+        banner = f"background-image:linear-gradient(95deg,#172f3cf2,#172f3c66),url(data:image/jpeg;base64,{photo})"
+    st.markdown(f'<header class="court-banner" style="{banner}"><h1>{title}</h1></header>', unsafe_allow_html=True)
+
+
+if page == "Overview":
+    render_banner("Court overview")
+    court_column, _, register_column = st.columns([3, 2, 1], vertical_alignment="center")
+    with court_column:
+        sc, dc, cn = court_selector("ov")
+    with register_column:
+        if st.button("Register filing", type="primary"):
+            st.session_state["workspace_destination"] = "Cases"
+            st.session_state["case_register_court"] = st.session_state["ov_court"]
+            return_to_filings(f"{sc}_{dc}_{cn}", "Upload PDF")
+            st.rerun()
+    court = (sc, dc, int(cn))
+    cases = ongoing_cases(court)
+    st.subheader(f"Ongoing cases ({len(cases)})")
+    if cases:
+        by_id = {case["id"]: case["filing_reference"] for case in cases}
+        types = {**load_type_lookup(), **court_case_type_labels(*court)}
+        st.dataframe([
+            {"Filing": case["filing_reference"], "Case type": types.get(case["case_type"], case["case_type"]),
+             "Filed": case["filing_date"]}
+            for case in cases
+        ], hide_index=True)
+        selected = st.selectbox("Case to open", list(by_id), format_func=by_id.get, key=f"overview_case_{cn}")
+        if st.button("Open case record"):
+            st.session_state["workspace_destination"] = "Cases"
+            st.session_state["case_register_court"] = st.session_state["ov_court"]
+            open_filing(f"{sc}_{dc}_{cn}", selected)
+            st.rerun()
+    else:
+        st.info("There are no ongoing cases at this court.")
+
+elif page == "Cases":
+    render_banner("Cases")
+    st.markdown('<div class="page-desc">Register, upload, and review case filings</div>', unsafe_allow_html=True)
+    st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
+    state_code, dist_code, court_no = court_selector(
+        key_prefix="case_register"
+    )
+
+    if court_no is None:
+        st.info("Select a court to register a filing or view its cases.")
+    else:
+        court = (state_code, dist_code, court_no)
+        court_key = f"{state_code}_{dist_code}_{court_no}"
+        local_types = court_case_type_labels(*court)
+        case_types = {**load_type_lookup(), **local_types}
+
+        # ── Tab layout: Upload PDF | Manual Entry | Case List ──
+        detail_key = f"case_detail_{court_key}"
+        focus_key = f"registered_case_{court_key}"
+        focused = get_case(st.session_state[focus_key]) if focus_key in st.session_state else None
+        if focused:
+            with st.container(horizontal=True):
+                if st.button("Upload another PDF", type="primary"):
+                    return_to_filings(court_key, "Upload PDF")
+                    st.rerun()
+                if st.button("Back to case list"):
+                    return_to_filings(court_key, "Solved Cases" if focused["stage"] == "disposed" else "Ongoing Cases")
+                    st.rerun()
+                if st.button("Review filing details"):
+                    st.session_state[f"review_registered_{court_key}"] = focused["id"]
+                if st.session_state.get(f"review_registered_{court_key}") == focused["id"]:
+                    if st.button("View registered case"):
+                        del st.session_state[f"review_registered_{court_key}"]
+                        st.rerun()
+            if st.session_state.get(f"review_registered_{court_key}") == focused["id"]:
+                st.subheader("Registered filing details")
+                st.table([{"Field": label, "Registered value": str(value or "Not recorded")}
+                          for label, value in (("Filing reference", focused["filing_reference"]),
+                                               ("Filing date", focused["filing_date"]),
+                                               ("Case type", case_types.get(focused["case_type"], focused["case_type"])),
+                                               ("CNR", focused.get("cnr")), ("Court", st.session_state["prototype_court"]))])
+            else:
+                show_filing(focused, court, case_types)
+            st.stop()
+        tab_upload, tab_list, tab_solved = st.tabs(["Upload PDF", "Ongoing Cases", "Solved Cases"], key=f"filings_section_{court_key}", on_change="rerun")
+
+        # ────── TAB: PDF Upload ──────
+        with tab_upload:
+            progress = st.empty()
+            progress.markdown(filing_steps(1), unsafe_allow_html=True)
+            with st.container(key="filing_intake"):
+                upload_column, options_column = st.columns([2, 1], gap="large")
+                with upload_column:
+                    st.markdown(
+                        '<div class="intake-heading"><span class="intake-pdf" aria-hidden="true">PDF</span>'
+                        '<div><h2>Upload a case filing</h2>'
+                        '<p>Upload your PDF, then check the details we find.</p></div></div>',
+                        unsafe_allow_html=True,
                     )
-                    fig_types.update_layout(height=max(300, len(top_types) * 30 + 100), yaxis={"categoryorder": "total ascending"})
-                    st.plotly_chart(fig_types, use_container_width=True)
+                    uploaded_file = st.file_uploader(
+                        "Choose a PDF file", type=["pdf"],
+                        key=f"pdf_upload_{court_key}",
+                        label_visibility="collapsed",
+                    )
+                with options_column:
+                    st.markdown(
+                        '<div class="intake-options"><h3>Other ways to start</h3></div>',
+                        unsafe_allow_html=True,
+                    )
+                    if int(court_no) == 2:
+                        with st.expander("Try a sample filing"):
+                            today = date.today()
+                            used = {f["filing_reference"].upper() for f in list_cases(*court)}
+                            serial = 1
+                            while f"DEMO/{serial}/{today.year}" in used:
+                                serial += 1
+                            ref = f"DEMO/{serial}/{today.year}"
+                            st.download_button(
+                                "Download sample PDF",
+                                data=create_sample_filing(ref, today),
+                                file_name=f"Pune-Civil-{serial}-{today.year}.pdf",
+                                mime="application/pdf",
+                            )
+                            st.caption("Upload the downloaded PDF to try the review step.")
 
-                    # Backlog alerts
-                    critical = type_data[type_data["months_to_clear"] > 24]
-                    if not critical.empty:
-                        st.markdown("### 🚨 Backlog Alerts")
-                        st.error(f"**{len(critical)} case type(s)** will take over 24 months to clear at current disposal rates:")
-                        for _, row in critical.head(5).iterrows():
-                            st.markdown(f"- 🔴 **{row['type_name_s']}**: {int(row['pending_count']):,} pending, "
-                                        f"~{row['months_to_clear']:.0f} months to clear at {row['avg_monthly_disposals']:.1f} disposals/month")
+            if uploaded_file is not None:
+                file_bytes = uploaded_file.getvalue()
+                valid, msg = validate_pdf(file_bytes)
 
-                    st.markdown("#### Detailed Table")
-                    display_cols = ["type_name_s", "total_cases", "pending_count", "resolved_count",
-                                    "delay_rate", "avg_duration_months", "avg_monthly_disposals", "months_to_clear"]
-                    display_cols = [c for c in display_cols if c in type_data.columns]
-                    st.dataframe(type_data[display_cols].head(20).style.format({
-                        "delay_rate": "{:.1%}", "avg_duration_months": "{:.1f}",
-                        "avg_monthly_disposals": "{:.1f}", "months_to_clear": "{:.0f}",
-                    }), use_container_width=True)
+                if not valid:
+                    st.error(f"{msg}")
+                else:
+                    st.success(f"Valid PDF: {msg}")
 
-            # ── Yearly Trends ──
-            if not yearly_data.empty and len(yearly_data) > 1:
-                st.markdown("---")
-                st.markdown("### 📈 Yearly Trends")
-                tc1, tc2, tc3 = st.columns(3)
-                with tc1:
-                    fig_f = px.line(yearly_data, x="filing_year", y="filings_count",
-                                   title="Filing Volume", markers=True,
-                                   labels={"filing_year": "Year", "filings_count": "Cases Filed"})
-                    fig_f.update_layout(height=300)
-                    st.plotly_chart(fig_f, use_container_width=True)
-                with tc2:
-                    fig_cr = px.line(yearly_data, x="filing_year", y="clearance_ratio",
-                                    title="Clearance Ratio", markers=True,
-                                    labels={"filing_year": "Year", "clearance_ratio": "Ratio"})
-                    fig_cr.add_hline(y=1.0, line_dash="dash", line_color="green", annotation_text="Target = 1.0")
-                    fig_cr.update_layout(height=300)
-                    st.plotly_chart(fig_cr, use_container_width=True)
-                with tc3:
-                    fig_d = px.line(yearly_data, x="filing_year", y="avg_duration_months",
-                                   title="Avg Case Duration", markers=True,
-                                   labels={"filing_year": "Year", "avg_duration_months": "Months"})
-                    fig_d.update_layout(height=300)
-                    st.plotly_chart(fig_d, use_container_width=True)
+                    progress.markdown(filing_steps(2), unsafe_allow_html=True)
 
-            # ── Comparison to State Average ──
-            st.markdown("---")
-            st.markdown("### 🏅 Comparison to State Average")
-            all_state = load_court_stats()
-            if not all_state.empty:
-                state_courts = all_state[all_state["state_code"] == state_code]
-                if not state_courts.empty:
-                    state_avg = {
-                        "Delay Rate": state_courts["delay_rate"].mean(),
-                        "Clearance Ratio": state_courts["clearance_ratio"].mean(),
-                        "Avg Duration (mo)": state_courts["avg_duration_months"].mean(),
-                        "Pending Load": state_courts["pending_load"].mean(),
-                    }
-                    this_court = {
-                        "Delay Rate": court_data["delay_rate"],
-                        "Clearance Ratio": court_data["clearance_ratio"],
-                        "Avg Duration (mo)": court_data["avg_duration_months"],
-                        "Pending Load": court_data["pending_load"],
-                    }
-                    comp_df = pd.DataFrame({
-                        "Metric": list(state_avg.keys()),
-                        "This Court": [this_court[k] for k in state_avg],
-                        f"State Avg ({selected_state_name})": list(state_avg.values()),
-                    })
-                    fig_comp = go.Figure()
-                    fig_comp.add_trace(go.Bar(name="This Court", x=comp_df["Metric"], y=comp_df["This Court"], marker_color="#3498db"))
-                    fig_comp.add_trace(go.Bar(name=f"State Avg", x=comp_df["Metric"], y=comp_df[f"State Avg ({selected_state_name})"], marker_color="#95a5a6"))
-                    fig_comp.update_layout(barmode="group", height=350, title="This Court vs State Average")
-                    st.plotly_chart(fig_comp, use_container_width=True)
+                    # Extract pages
+                    document_key = sha256(file_bytes).hexdigest()
+                    extraction = st.session_state.get(f"extracted_pdf_{court_key}")
+                    if extraction is None or extraction[0] != document_key:
+                        with st.spinner("Extracting text from PDF..."):
+                            extraction = (document_key, extract_pages(file_bytes, use_ocr=True))
+                            st.session_state[f"extracted_pdf_{court_key}"] = extraction
+                    pages = extraction[1]
 
-            st.markdown('<p class="disclaimer">📊 Statistics derived from DevDataLab judicial data (2010-2018). '
-                        'Designed for integration with eCourts real-time data feeds.</p>', unsafe_allow_html=True)
+                    # Show page summary
+                    text_pages = sum(1 for p in pages if p.has_text)
+                    ocr_pages = sum(1 for p in pages if p.needs_ocr)
+                    st.markdown(f"**Pages:** {len(pages)} total | {text_pages} with text | {ocr_pages} needing OCR")
 
-        else:
-            st.info("No data found for the selected court. Try a different selection.")
+                    if ocr_pages > 0:
+                        ocr_ok, ocr_msg = ocr_available()
+                        if ocr_ok:
+                            st.warning("OCR could not read every page. Review the extracted text and enter missing fields manually.")
+                        else:
+                            st.warning(f"{ocr_pages} page(s) need OCR but: {ocr_msg}. "
+                                       "You can still review and manually complete the extracted fields.")
+
+                    # Show page details in expander
+                    with st.expander("Page-by-page extraction", expanded=False):
+                        for p in pages:
+                            status = "Text" if p.has_text else "Needs OCR"
+                            st.markdown(f"**Page {p.page_number}** — {status} ({p.char_count} chars)")
+                            if p.has_text and p.text:
+                                st.text(p.text[:500] + ("..." if len(p.text) > 500 else ""))
+
+                    # Extract fields
+                    fields = extract_fields(pages)
+                    if not text_pages:
+                        st.warning(
+                            f"{uploaded_file.name}: no page had enough extractable text. "
+                            "If this is a scan, enter the filing details manually or upload "
+                            "a PDF with selectable text."
+                        )
+                    elif not any((fields.cnr, fields.filing_reference, fields.filing_date,
+                                  fields.case_type, fields.court_name)):
+                        st.warning(
+                            f"{uploaded_file.name}: text was extracted, but no filing fields "
+                            "were recognized. Open Page-by-page extraction to check the text, "
+                            "then enter the details manually."
+                        )
+
+                    st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
+                    st.markdown('<div class="section-header">Extracted Fields — Review & Correct</div>', unsafe_allow_html=True)
+                    st.caption("Fields are auto-extracted from the document. Please review and correct before saving.")
+
+                    if not case_types:
+                        st.warning("Case type directory unavailable. Registration requires it.")
+                    else:
+                        review_key = f"pdf_review_{court_key}_{document_key}"
+                        detected_type = fields.case_type.casefold() if fields.case_type else ""
+                        matches = [
+                            code for code, name in local_types.items()
+                            if detected_type and name.strip().casefold() == detected_type
+                        ]
+                        if fields.case_type_code in matches:
+                            matches = [fields.case_type_code]
+                        sorted_types = sorted(case_types, key=lambda code: (
+                            code not in local_types, case_types[code].casefold(), code
+                        ))
+                        default_idx = sorted_types.index(matches[0]) if len(matches) == 1 else None
+                        missing = []
+                        suggested_date = fields.filing_date
+                        if suggested_date and suggested_date > date.today():
+                            st.warning("The PDF shows a future filing date. Enter the correct date below.")
+                            suggested_date = None
+                        if not suggested_date:
+                            missing.append("enter the filing date")
+                        if default_idx is None:
+                            missing.append("select the case type")
+                        if missing:
+                            st.info("To register this case, " + " and ".join(missing) + ".")
+                        else:
+                            st.info("We found the filing date and case type. Check the details below before reviewing the forecast.")
+                        with st.container(border=True):
+                            cnr_val = st.text_input(
+                                "CNR (Case Number Record)",
+                                key=f"{review_key}_cnr",
+                                value=fields.cnr or "",
+                                help="Official CNR if present. Leave blank if not available.",
+                            )
+                            if fields.cnr_source:
+                                st.caption("From the PDF")
+                                st.text(fields.cnr_source)
+                            ref_val = st.text_input(
+                                "Filing Reference *",
+                                key=f"{review_key}_reference",
+                                value=fields.filing_reference or "",
+                                help="Case number, filing number, or petition number. "
+                                     "If blank, a local intake reference will be generated.",
+                            )
+                            if fields.filing_ref_source:
+                                st.caption("From the PDF")
+                                st.text(fields.filing_ref_source)
+                            filing_date_val = st.date_input(
+                                "Filing Date *",
+                                key=f"{review_key}_date",
+                                value=suggested_date,
+                                max_value=date.today(),
+                                help="When was the case filed? Must be explicitly set.",
+                            )
+                            if fields.filing_date_source:
+                                st.caption("From the PDF")
+                                st.text(fields.filing_date_source)
+                            if detected_type and default_idx is None:
+                                st.caption(f"Detected category: {detected_type}. Select the exact filing type.")
+
+                            type_code = st.selectbox(
+                                "Case Type *",
+                                key=f"{review_key}_type",
+                                options=sorted_types,
+                                index=default_idx,
+                                placeholder="Select case type",
+                                format_func=lambda code: f"{case_types[code]} ({code})",
+                            )
+
+                            if fields.case_type_source:
+                                st.caption("From the PDF")
+                                st.text(fields.case_type_source)
+                            # Court mismatch warning
+                            if fields.court_name:
+                                st.info(f"Court mentioned in document: **{fields.court_name}**. "
+                                        "Verify this matches the selected court above.")
+
+                            if fields.raw_dates:
+                                with st.expander("Other dates in the PDF"):
+                                    for found_date, context in fields.raw_dates[:8]:
+                                        st.text(f"{found_date} | {context}")
+
+                        draft_forecast = None
+                        if filing_date_val is not None and type_code is not None:
+                            inputs = (*court, type_code, filing_date_val)
+                            draft_forecast = filing_forecast(court, type_code, filing_date_val, MODEL_VERSION)
+                            st.subheader("Review the delay prediction")
+                            _render_forecast(draft_forecast, draft_forecast.generated_at, review_key,
+                                             case_cohort(court, type_code), inputs)
+                        confirm_btn = st.button("Confirm & Register Case", type="primary",
+                                                key=f"{review_key}_confirm", disabled=draft_forecast is None)
+
+                        if confirm_btn:
+                            if filing_date_val is None:
+                                st.error("Filing date is required. The document did not contain a "
+                                         "recognizable filing date — please enter it manually.")
+                            elif type_code is None:
+                                st.error("Select a case type.")
+                            else:
+                                try:
+                                    case_id = register_case(
+                                        *court,
+                                        filing_reference=ref_val if ref_val.strip() else "",
+                                        filing_date=filing_date_val,
+                                        case_type=type_code,
+                                        cnr=cnr_val.strip() if cnr_val.strip() else None,
+                                        source="pdf_upload",
+                                        forecast_json=draft_forecast.to_json(),
+                                        model_version=draft_forecast.model_version,
+                                    )
+                                    st.success(f"Case registered (ID: {case_id})")
+                                    open_filing(court_key, case_id)
+                                    st.rerun()
+                                except ValueError as error:
+                                    st.error(str(error))
+
+        # ────── TAB: Manual Entry ──────
+        with options_column, st.expander("Enter details manually"):
+            st.markdown('<div class="section-header">Register a Filing Manually</div>', unsafe_allow_html=True)
+            if case_types:
+                with st.form(f"register_filing_{court_key}"):
+                    reference = st.text_input(
+                        "Filing reference",
+                        key=f"reference_{court_key}",
+                    )
+                    filing_date = st.date_input(
+                        "Filing date",
+                        value=date.today(),
+                        max_value=date.today(),
+                        key=f"filing_date_{court_key}",
+                    )
+                    type_code = st.selectbox(
+                        "Case type",
+                        options=sorted(case_types, key=case_types.get),
+                        index=None,
+                        placeholder="Search for a case type",
+                        format_func=lambda code: f"{case_types[code]} ({code})",
+                        key=f"case_type_{court_key}",
+                    )
+                    submitted = st.form_submit_button("Register filing")
+
+                if submitted:
+                    if type_code is None:
+                        st.error("Select a case type.")
+                    else:
+                        try:
+                            case_id = register_case(
+                                *court,
+                                filing_reference=reference,
+                                filing_date=filing_date,
+                                case_type=type_code,
+                            )
+                        except ValueError as error:
+                            st.error(str(error))
+                        else:
+                            st.success(f"Registered filing {reference.strip() or '(auto-ref)'} (ID: {case_id})")
+                            open_filing(court_key, case_id)
+                            st.rerun()
+            else:
+                st.warning("The case type directory is unavailable. Registration requires it.")
+
+        # ────── TAB: Case List ──────
+        selected_case_id = None
+        with tab_list:
+            st.markdown('<div class="section-header">Ongoing cases at this court</div>', unsafe_allow_html=True)
+            filings = ongoing_cases(court)
+            type_lookup_map = case_types or {}
+
+            if filings:
+                # Styled case rows
+                for f in filings:
+                    type_name = type_lookup_map.get(f["case_type"], f["case_type"])
+                    forecast = case_forecast(f, court)
+                    has_forecast = "Available" if forecast and forecast.available else "Unavailable"
+                    source_badge = "PDF upload" if f.get("source") == "pdf_upload" else "Manual entry"
+                    st.markdown(
+                        f'<div class="case-row">'
+                        f'<strong>{escape(f["filing_reference"])}</strong> &nbsp;'
+                        f'<span class="stage-badge stage-registered">ONGOING</span> &nbsp;'
+                        f'<span class="resource-type-badge ">{source_badge}</span> &nbsp;'
+                        f'<span style="color:#64748b;font-size:0.85rem;">'
+                        f'{f["filing_date"]} · {escape(str(type_name))} · Forecast: {has_forecast}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                # Case detail viewer
+                st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
+                case_ids = [f["id"] for f in filings]
+                selected_case_id = st.selectbox(
+                    "View case detail:",
+                    options=case_ids, index=None,
+                    key=detail_key,
+                    format_func=lambda cid: next(
+                        (f"{f['filing_reference']} ({f['filing_date']})" for f in filings if f["id"] == cid),
+                        str(cid)
+                    ),
+                )
+            else:
+                st.markdown(
+                    '<div class="empty-state">'
+                    '<div class="empty-icon"></div>'
+                    '<div class="empty-text">No filings registered at this court yet</div>'
+                    '<div class="empty-hint">Upload a PDF or enter a case manually in the tabs above</div>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+
+            if selected_case_id is not None:
+                if st.button("Open case record"):
+                    open_filing(court_key, selected_case_id)
+                    st.rerun()
+        with tab_solved:
+            solved = [c for c in list_cases(*court) if c["stage"] == "disposed"]
+            if solved:
+                rows = []
+                for c in solved:
+                    completed = (c["completed_at"] or "")[:10]
+                    elapsed = (date.fromisoformat(completed) - date.fromisoformat(c["filing_date"])).days if completed else None
+                    rows.append({"Filing": c["filing_reference"], "Case type": case_types.get(c["case_type"], c["case_type"]),
+                                 "Filed": c["filing_date"], "Completed": completed or "Unknown", "Actual days": elapsed})
+                st.table(rows)
+                by_id = {c["id"]: c["filing_reference"] for c in solved}
+                solved_id = st.selectbox("Open solved case", list(by_id), index=None, format_func=by_id.get)
+                if solved_id is not None:
+                    if st.button("Open solved record"):
+                        open_filing(court_key, solved_id)
+                        st.rerun()
+            else:
+                st.info("Completed cases at this court will appear here.")
 
 
 # ============================================================
-# PAGE 3: CASE PREDICTION (UPGRADED)
+# PAGE: RESOURCES
 # ============================================================
-elif page == "🎯 Case Prediction":
-    st.markdown("# 🎯 Smart Case Prediction")
-    st.markdown("Select a court and case type — congestion features are auto-populated from real court data.")
-    st.markdown("---")
+elif page == "Resources":
+    render_banner("Court Resources")
+    st.markdown('<div class="page-desc">Set resource quantities and see the allocation for each case</div>', unsafe_allow_html=True)
+    st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
 
-    clf = load_classifier()
-    q_models = load_quantile_models()
-    type_lookup = load_type_lookup()
+    sc, dc, cn = court_selector(key_prefix="res")
 
-    if clf is None:
-        st.error("❌ Classifier model not loaded. Run training pipeline first.")
+    if sc and dc and cn and cn != "__ALL__":
+        court_args = (sc, dc, int(cn))
+
+        resources = list_resources(*court_args)
+        saved = {kind: sum(r["resource_type"] == kind for r in resources) for kind in RESOURCE_LABELS}
+
+        st.subheader("Available quantities")
+        st.caption("Change a quantity to save it and refresh allocations for every pending case.")
+        if error := st.session_state.pop(f"quantity_error_{court_args}", None):
+            st.error(error)
+        if st.session_state.pop(f"quantity_updated_{court_args}", False):
+            st.success("Resource quantities saved and allocations updated.")
+        for column, (kind, label) in zip(st.columns(3), RESOURCE_LABELS.items()):
+            field = f"live_quantity_{court_args}_{kind}"
+            st.session_state[field] = saved[kind]
+            column.number_input(f"{label}s", min_value=0, step=1, key=field,
+                                on_change=update_resource_quantity,
+                                args=(court_args, kind, field, saved[kind]))
+
+        render_court_allocation(court_args, ongoing_cases(court_args), resources)
+
     else:
-        col_sel, col_case = st.columns([1, 1])
-
-        with col_sel:
-            st.markdown("### 🏛️ Select Court")
-            sc, dc, cn = court_selector(key_prefix="cp", show_all_option=False)
-
-        court_info = None
-        if sc and dc and cn and cn != "__ALL__":
-            court_info = get_court_data(sc, dc, cn)
-
-        with col_case:
-            st.markdown("### 📋 Case Details")
-            # Case type dropdown
-            type_options = {}
-            for code, name in sorted(type_lookup.items(), key=lambda x: x[1]):
-                type_options[f"{name} ({code})"] = float(code)
-            if not type_options:
-                type_options = {f"Type {i}": float(i) for i in [929, 977, 981, 956, 915]}
-
-            selected_type = st.selectbox("Case Type", list(type_options.keys()))
-            type_code = type_options[selected_type]
-
-            filing_date = st.date_input("Filing Date", value=date.today())
-            filing_year = filing_date.year
-            filing_month = filing_date.month
-            filing_quarter = (filing_month - 1) // 3 + 1
-            filing_dow = filing_date.weekday()
-
-        # Show auto-populated congestion features
-        if court_info is not None:
-            st.markdown("---")
-            st.markdown("### 🏗️ Auto-Populated Court Congestion Features")
-            st.success("✅ Court data loaded! Features auto-filled from historical statistics.")
-            ac1, ac2, ac3, ac4 = st.columns(4)
-            with ac1: st.metric("Monthly Filings", f"{court_info['avg_monthly_filings']:.0f}")
-            with ac2: st.metric("Pending Load", f"{court_info['pending_load']:.2f}")
-            with ac3: st.metric("Clearance Ratio", f"{court_info['clearance_ratio']:.3f}")
-            with ac4: st.metric("Court Mean Duration", f"{court_info['court_mean_duration']:.1f} mo")
-
-            # Get type-specific stats
-            ct_data = get_court_type_data(sc, dc, cn)
-            type_row = ct_data[ct_data["type_name"] == type_code] if not ct_data.empty else pd.DataFrame()
-            cat_med = type_row["avg_duration_months"].iloc[0] if not type_row.empty else 12.0
-            cat_mean = cat_med
-            cat_std = cat_med * 0.8
-
-            if st.button("🔍 Predict Delay Risk & Duration", type="primary"):
-                month_sin = np.sin(2 * np.pi * filing_month / 12)
-                month_cos = np.cos(2 * np.pi * filing_month / 12)
-                dow_sin = np.sin(2 * np.pi * filing_dow / 7)
-                dow_cos = np.cos(2 * np.pi * filing_dow / 7)
-                is_peak = 1 if filing_month in [1, 3, 7, 10] else 0
-
-                features = pd.DataFrame([{
-                    'state_code': sc, 'dist_code': dc, 'court_no': int(cn),
-                    'type_name': type_code,
-                    'filing_year': filing_year, 'filing_month': filing_month,
-                    'filing_quarter': filing_quarter, 'filing_day_of_week': filing_dow,
-                    'month_sin': month_sin, 'month_cos': month_cos,
-                    'dow_sin': dow_sin, 'dow_cos': dow_cos,
-                    'is_peak_season': is_peak,
-                    'court_monthly_filings': court_info['avg_monthly_filings'],
-                    'court_pending_load': court_info['pending_load'],
-                    'court_clearance_ratio': court_info['clearance_ratio'],
-                    'court_total_cases': court_info['total_cases'],
-                    'court_median_duration': court_info['court_median_duration'],
-                    'court_mean_duration': court_info['court_mean_duration'],
-                    'cat_median_duration': cat_med,
-                    'cat_mean_duration': cat_mean,
-                    'cat_std_duration': cat_std,
-                }], columns=FEATURE_COLS).astype(np.float32)
-
-                risk_prob = clf.predict_proba(features)[0][1]
-                risk_class = clf.predict(features)[0]
-
-                st.markdown("---")
-                st.markdown(f"## {risk_badge(risk_prob)}", unsafe_allow_html=True)
-
-                mcol1, mcol2, mcol3, mcol4 = st.columns(4)
-                with mcol1: st.metric("Delay Probability", f"{risk_prob*100:.1f}%")
-                with mcol2: st.metric("Classification", "⚠️ DELAYED" if risk_class else "✅ ON TIME")
-
-                if q_models:
-                    q_preds = {a: float(m.predict(features)[0]) for a, m in q_models.items()}
-                    lower = max(0, q_preds.get(0.05, 0))
-                    q25 = max(lower, q_preds.get(0.25, 0))
-                    median = max(q25, q_preds.get(0.50, 0))
-                    q75 = max(median, q_preds.get(0.75, 0))
-                    upper = max(q75, q_preds.get(0.95, 0))
-
-                    with mcol3: st.metric("Median Duration", f"{median:.1f} months")
-                    with mcol4: st.metric("90% Range", f"{lower:.1f} – {upper:.1f} mo")
-
-                    st.markdown("### 📊 Predicted Duration Range")
-                    fig = go.Figure()
-                    fig.add_trace(go.Bar(y=['Duration'], x=[upper-lower], base=[lower], orientation='h',
-                                        name='90% interval', marker_color='rgba(52,152,219,0.3)', width=0.6))
-                    fig.add_trace(go.Bar(y=['Duration'], x=[q75-q25], base=[q25], orientation='h',
-                                        name='50% interval', marker_color='rgba(52,152,219,0.6)', width=0.6))
-                    fig.add_trace(go.Scatter(x=[median], y=['Duration'], mode='markers', name='Median',
-                                            marker=dict(size=16, color='#e74c3c', symbol='diamond')))
-                    fig.update_layout(title='Predicted Case Duration (months)', xaxis_title='Months', height=200,
-                                     showlegend=True, barmode='overlay')
-                    st.plotly_chart(fig, use_container_width=True)
-
-                # SHAP explanation
-                st.markdown("### 🔍 Why This Prediction?")
-                try:
-                    import shap
-                    explainer = shap.TreeExplainer(clf)
-                    shap_vals = explainer(features)
-                    contributions = pd.DataFrame({
-                        'Feature': FEATURE_COLS,
-                        'SHAP Value': shap_vals.values[0],
-                        'Actionable': [f in ACTIONABLE_FEATURES for f in FEATURE_COLS]
-                    }).sort_values('SHAP Value', key=abs, ascending=False)
-
-                    risk_up = contributions[contributions['SHAP Value'] > 0].head(5)
-                    risk_down = contributions[contributions['SHAP Value'] < 0].head(5)
-
-                    ecol1, ecol2 = st.columns(2)
-                    with ecol1:
-                        st.markdown("**⬆️ Factors Increasing Delay Risk:**")
-                        for _, r in risk_up.iterrows():
-                            tag = " ⚡" if r['Actionable'] else ""
-                            st.markdown(f"- `{r['Feature']}`: +{r['SHAP Value']:.3f}{tag}")
-                    with ecol2:
-                        st.markdown("**⬇️ Factors Reducing Delay Risk:**")
-                        for _, r in risk_down.iterrows():
-                            tag = " ⚡" if r['Actionable'] else ""
-                            st.markdown(f"- `{r['Feature']}`: {r['SHAP Value']:.3f}{tag}")
-
-                    if risk_up[risk_up['Actionable']].shape[0] > 0:
-                        st.info("⚡ Features marked with ⚡ are **actionable** — court administrators can influence these through resource reallocation.")
-                except Exception as e:
-                    st.warning(f"SHAP explanation unavailable: {e}")
-        else:
-            st.info("👆 Select a valid court (not 'All Courts') to auto-populate features and run predictions.")
-
-
-# ============================================================
-# PAGE 4: RESOURCE OPTIMIZER (AUTO-POPULATED)
-# ============================================================
-elif page == "💊 Resource Optimizer":
-    st.markdown("# 💊 Resource Allocation Optimizer")
-    st.markdown("Select a court to auto-populate its backlog, then optimize resource distribution.")
-    st.markdown("---")
-
-    st.markdown("### 🏛️ Select Court")
-    sc, dc, cn = court_selector(key_prefix="ro")
-
-    if sc and dc and cn:
-        court_data = get_court_data(sc, dc, cn)
-        type_data = get_court_type_data(sc, dc, cn)
-
-        if court_data is not None and not type_data.empty:
-            # Show current court status
-            st.markdown("---")
-            st.markdown("### 📊 Current Court Status")
-            m1, m2, m3, m4 = st.columns(4)
-            with m1: st.metric("Total Pending", f"{int(court_data['pending_count']):,}")
-            with m2: st.metric("Delay Rate", f"{court_data['delay_rate']*100:.1f}%")
-            with m3: st.metric("Clearance Ratio", f"{court_data['clearance_ratio']:.2f}")
-            with m4: st.metric("Avg Duration", f"{court_data['avg_duration_months']:.1f} mo")
-
-            # Auto-populated backlog table
-            st.markdown("### 📥 Backlog by Case Category (Auto-populated)")
-            top_types = type_data[type_data["pending_count"] > 0].head(10)
-
-            if not top_types.empty:
-                display_df = top_types[["type_name_s", "pending_count", "avg_monthly_disposals",
-                                        "delay_rate", "months_to_clear"]].copy()
-                display_df.columns = ["Category", "Pending", "Monthly Disposals", "Delay Rate", "Months to Clear"]
-                st.dataframe(display_df.style.format({
-                    "Delay Rate": "{:.1%}", "Months to Clear": "{:.0f}",
-                    "Monthly Disposals": "{:.1f}"
-                }), use_container_width=True)
-
-                st.markdown("---")
-                col_opt1, col_opt2, col_opt3 = st.columns(3)
-                with col_opt1:
-                    total_budget = st.slider("Total Extra Weekly Processing Slots", 5, 200, 50, 5)
-                with col_opt2:
-                    planning_horizon = st.slider("Planning Horizon (months)", 3, 36, 12)
-                with col_opt3:
-                    efficiency = st.slider("Cases/Slot/Month", 0.1, 2.0, 0.5, 0.1)
-
-                if st.button("🧮 Optimize Resource Allocation", type="primary"):
-                    # Build optimizer input
-                    opt_input = top_types[["type_name_s", "pending_count", "avg_monthly_disposals",
-                                           "delayed_count", "resolved_count", "months_to_clear"]].copy()
-                    opt_input.columns = ["category", "pending_count", "avg_monthly_disposals",
-                                         "predicted_delayed", "resolved_count", "months_to_clear"]
-                    opt_input = opt_input.reset_index(drop=True)
-
-                    with st.spinner("Running optimization..."):
-                        allocation = optimize_slot_allocation(opt_input, total_budget=total_budget,
-                                                              slots_per_case_month=efficiency)
-
-                    st.markdown("---")
-                    st.markdown("## ✅ Optimal Resource Allocation")
-
-                    alloc_nonzero = allocation[allocation['extra_slots_allocated'] > 0].sort_values(
-                        'extra_slots_allocated', ascending=True)
-                    if not alloc_nonzero.empty:
-                        fig = px.bar(alloc_nonzero, y='category', x='extra_slots_allocated', orientation='h',
-                                     title='Recommended Extra Slots per Category',
-                                     labels={'extra_slots_allocated': 'Extra Slots', 'category': 'Case Category'},
-                                     color='reduction_pct', color_continuous_scale='Greens',
-                                     text='extra_slots_allocated')
-                        fig.update_layout(height=max(300, len(alloc_nonzero) * 40 + 100))
-                        st.plotly_chart(fig, use_container_width=True)
-
-                    st.markdown("### Detailed Allocation & Impact")
-                    result_cols = ['category', 'current_pending', 'extra_slots_allocated',
-                                   'extra_cases_processed', 'projected_backlog', 'backlog_reduction', 'reduction_pct']
-                    result_cols = [c for c in result_cols if c in allocation.columns]
-                    st.dataframe(allocation[result_cols].style.format({
-                        'current_pending': '{:,}', 'extra_cases_processed': '{:,}',
-                        'projected_backlog': '{:,}', 'backlog_reduction': '{:,}',
-                        'reduction_pct': '{:.1f}%'
-                    }), use_container_width=True)
-
-                    total_reduction = allocation['backlog_reduction'].sum()
-                    total_pending = allocation['current_pending'].sum()
-                    st.success(f"**Total backlog reduction: {total_reduction:,} cases "
-                               f"({total_reduction/max(total_pending,1)*100:.1f}% of total pending)**")
-
-                    # Simulation
-                    st.markdown("---")
-                    st.markdown("## 📈 Before vs After Simulation")
-                    scenarios = simulate_backlog(opt_input, allocation, months=planning_horizon,
-                                                slots_per_case_month=efficiency)
-                    comparison = compare_scenarios(scenarios)
-
-                    fig2 = go.Figure()
-                    fig2.add_trace(go.Scatter(
-                        x=comparison['month'], y=comparison['baseline_pending'],
-                        name='Without Intervention', mode='lines+markers',
-                        line=dict(color='#e74c3c', width=2, dash='dash'),
-                        fill='tozeroy', fillcolor='rgba(231,76,60,0.1)'))
-                    fig2.add_trace(go.Scatter(
-                        x=comparison['month'], y=comparison['intervention_pending'],
-                        name='With Intervention', mode='lines+markers',
-                        line=dict(color='#27ae60', width=3),
-                        fill='tozeroy', fillcolor='rgba(39,174,96,0.1)'))
-                    fig2.update_layout(title=f'Projected Total Backlog Over {planning_horizon} Months',
-                                      xaxis_title='Month', yaxis_title='Total Pending Cases', height=450)
-                    st.plotly_chart(fig2, use_container_width=True)
-
-                    fig3 = px.area(comparison, x='month', y='reduction',
-                                  title='Cumulative Backlog Reduction Over Time',
-                                  labels={'month': 'Month', 'reduction': 'Cases Reduced'},
-                                  color_discrete_sequence=['#2ecc71'])
-                    fig3.update_layout(height=350)
-                    st.plotly_chart(fig3, use_container_width=True)
-            else:
-                st.info("No pending cases found for this court.")
-        else:
-            st.info("No data found for the selected court.")
-
-
-# ============================================================
-# PAGE 5: BATCH ANALYSIS
-# ============================================================
-elif page == "📊 Batch Analysis":
-    st.markdown("# 📊 Batch Case Analysis")
-    st.markdown("Upload a CSV of cases or use sample data from the validation set.")
-
-    clf = load_classifier()
-    q_models = load_quantile_models()
-    type_lookup = load_type_lookup()
-
-    tab1, tab2 = st.tabs(["📁 Upload CSV", "📋 Sample from Dataset"])
-
-    with tab2:
-        if st.button("Load Sample (1000 cases from 2017 validation set)"):
-            sample = load_sample_data()
-            if sample is not None:
-                sample = sample[sample['is_resolved'] == True].head(1000)
-                if clf is not None:
-                    X_batch = sample[FEATURE_COLS].fillna(-999).astype(np.float32)
-                    sample['risk_prob'] = clf.predict_proba(X_batch)[:, 1]
-                    sample['risk_class'] = clf.predict(X_batch)
-                    sample['type_label'] = sample['type_name'].map(
-                        lambda x: type_lookup.get(str(float(x)), f'Type {x}') if pd.notna(x) else 'Unknown')
-
-                    st.markdown("### Summary")
-                    mc1, mc2, mc3, mc4 = st.columns(4)
-                    with mc1: st.metric("Total Cases", f"{len(sample):,}")
-                    with mc2: st.metric("High Risk (>70%)", f"{(sample['risk_prob'] >= 0.7).sum():,}")
-                    with mc3: st.metric("Moderate (40-70%)", f"{((sample['risk_prob'] >= 0.4) & (sample['risk_prob'] < 0.7)).sum():,}")
-                    with mc4: st.metric("Low Risk (<40%)", f"{(sample['risk_prob'] < 0.4).sum():,}")
-
-                    fig = px.histogram(sample, x='risk_prob', nbins=50,
-                                       title='Distribution of Delay Risk Scores',
-                                       labels={'risk_prob': 'Delay Risk Probability'},
-                                       color_discrete_sequence=['#3498db'])
-                    fig.add_vline(x=0.5, line_dash='dash', line_color='red', annotation_text='Decision Threshold')
-                    st.plotly_chart(fig, use_container_width=True)
-
-                    type_risk = sample.groupby('type_label')['risk_prob'].agg(['mean', 'count']).reset_index()
-                    type_risk = type_risk.sort_values('mean', ascending=False).head(15)
-                    fig2 = px.bar(type_risk, x='type_label', y='mean',
-                                 title='Avg Delay Risk by Case Type (Top 15)',
-                                 labels={'type_label': 'Case Type', 'mean': 'Avg Risk Score'},
-                                 color='mean', color_continuous_scale='RdYlGn_r')
-                    fig2.update_layout(xaxis_tickangle=-45)
-                    st.plotly_chart(fig2, use_container_width=True)
-
-                    display_cols = ['type_label', 'risk_prob', 'risk_class', 'duration_months',
-                                    'court_clearance_ratio', 'court_pending_load']
-                    display_cols = [c for c in display_cols if c in sample.columns]
-                    st.dataframe(sample[display_cols].sort_values('risk_prob', ascending=False).head(50),
-                                 use_container_width=True)
-
-    with tab1:
-        uploaded = st.file_uploader("Upload CSV with case data", type=['csv'])
-        if uploaded:
-            batch_df = pd.read_csv(uploaded)
-            st.write(f"Loaded {len(batch_df):,} cases")
-            st.dataframe(batch_df.head(20))
-            missing = [c for c in FEATURE_COLS if c not in batch_df.columns]
-            if missing:
-                st.warning(f"Missing columns: {missing}")
-            elif clf is not None:
-                if st.button("Run Batch Risk Scoring"):
-                    X = batch_df[FEATURE_COLS].fillna(-999).astype(np.float32)
-                    batch_df['risk_prob'] = clf.predict_proba(X)[:, 1]
-                    batch_df['risk_class'] = clf.predict(X)
-                    st.success(f"✅ Scored {len(batch_df):,} cases!")
-                    st.dataframe(batch_df.sort_values('risk_prob', ascending=False).head(50))
-
-
-# ============================================================
-# PAGE 6: SURVIVAL CURVES
-# ============================================================
-elif page == "📈 Survival Curves":
-    st.markdown("# 📈 Survival Analysis")
-    st.markdown("What percentage of cases remain pending after N months?")
-    st.markdown("---")
-
-    km_overall, km_by_type = load_km_models()
-    cox = load_cox_model()
-    type_lookup = load_type_lookup()
-
-    if km_overall is not None:
-        st.markdown("## Overall Kaplan-Meier Survival Curve")
-        sf = km_overall.survival_function_
-        ci = km_overall.confidence_interval_survival_function_
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=sf.index, y=sf.iloc[:, 0], mode='lines',
-                                 name='Survival Probability', line=dict(color='#2c3e50', width=2)))
-        if ci.shape[1] >= 2:
-            fig.add_trace(go.Scatter(x=ci.index, y=ci.iloc[:, 0], mode='lines',
-                                     name='95% CI Lower', line=dict(color='rgba(44,62,80,0.2)', width=0)))
-            fig.add_trace(go.Scatter(x=ci.index, y=ci.iloc[:, 1], mode='lines',
-                                     name='95% CI Upper', fill='tonexty',
-                                     line=dict(color='rgba(44,62,80,0.2)', width=0),
-                                     fillcolor='rgba(44,62,80,0.15)'))
-        fig.add_hline(y=0.5, line_dash='dash', line_color='red',
-                      annotation_text=f'Median = {km_overall.median_survival_time_:.1f} months')
-        fig.update_layout(xaxis_title='Months Since Filing', yaxis_title='P(Still Pending)',
-                          yaxis_range=[0, 1], height=450, title='Overall Case Survival')
-        st.plotly_chart(fig, use_container_width=True)
-
-        if km_by_type:
-            st.markdown("## Survival Curves by Case Type")
-            type_labels = {}
-            for code, km in km_by_type.items():
-                type_labels[code] = type_lookup.get(str(float(code)), f'Type {code}')
-            selected_types = st.multiselect("Select case types to compare:",
-                                             options=list(km_by_type.keys()),
-                                             default=list(km_by_type.keys())[:4],
-                                             format_func=lambda x: type_labels.get(x, f'Type {x}'))
-            if selected_types:
-                fig2 = go.Figure()
-                colors = px.colors.qualitative.Set2
-                for i, code in enumerate(selected_types):
-                    km = km_by_type[code]
-                    sf = km.survival_function_
-                    label = type_labels.get(code, f'Type {code}')
-                    med = km.median_survival_time_
-                    fig2.add_trace(go.Scatter(x=sf.index, y=sf.iloc[:, 0], mode='lines',
-                                              name=f'{label} (med={med:.1f}mo)',
-                                              line=dict(color=colors[i % len(colors)], width=2)))
-                fig2.update_layout(xaxis_title='Months', yaxis_title='P(Still Pending)',
-                                   yaxis_range=[0, 1], height=500, title='Case Survival by Type')
-                st.plotly_chart(fig2, use_container_width=True)
-
-                med_data = [{'Case Type': type_labels.get(c, f'Type {c}'), 'Code': c,
-                             'Median Survival (months)': round(km_by_type[c].median_survival_time_, 1)}
-                            for c in selected_types]
-                st.table(pd.DataFrame(med_data))
-
-    if cox is not None:
-        st.markdown("## 🔬 Cox Proportional Hazards Model")
-        st.metric("Concordance Index", f"{cox.concordance_index_:.4f}")
-        summary = cox.summary.copy()
-        summary['hazard_ratio'] = np.exp(summary['coef'])
-        summary['interpretation'] = summary['hazard_ratio'].apply(
-            lambda hr: f"{'Faster' if hr > 1 else 'Slower'} resolution by {abs(hr-1)*100:.1f}%")
-        st.markdown("### Hazard Ratios (HR > 1 = faster resolution)")
-        display = summary[['coef', 'exp(coef)', 'p', 'interpretation']].sort_values('coef', key=abs, ascending=False)
-        st.dataframe(display, use_container_width=True)
-
-    if km_overall is None:
-        st.warning("⚠️ Survival models not found. Run training pipeline first.")
-
-
-# ============================================================
-# PAGE 7: EXPLAINABILITY
-# ============================================================
-elif page == "🔍 Explainability":
-    st.markdown("# 🔍 Prediction Explainability (SHAP)")
-    st.markdown("Understand **why** the model predicts delays for specific cases.")
-    st.markdown("---")
-
-    shap_importance = load_shap_importance()
-    shap_values, X_shap = load_shap_data()
-
-    st.markdown("## 📊 Global Feature Importance")
-    if shap_importance is not None:
-        imp = shap_importance.copy()
-        imp['actionable'] = imp['feature'].isin(ACTIONABLE_FEATURES)
-        imp['color'] = imp['actionable'].map({True: '⚡ Actionable', False: '🔒 Non-Actionable'})
-
-        fig = px.bar(imp.head(15), y='feature', x='mean_abs_shap', orientation='h', color='color',
-                     color_discrete_map={'⚡ Actionable': '#27ae60', '🔒 Non-Actionable': '#3498db'},
-                     title='Top 15 Features by Mean |SHAP| Value',
-                     labels={'mean_abs_shap': 'Mean |SHAP Value|', 'feature': 'Feature'})
-        fig.update_layout(height=500, yaxis={'categoryorder': 'total ascending'})
-        st.plotly_chart(fig, use_container_width=True)
-
-        acol1, acol2 = st.columns(2)
-        with acol1:
-            st.markdown("#### ⚡ Actionable Factors")
-            st.markdown("*Court administrators can influence these:*")
-            for _, r in imp[imp['actionable']].head(10).iterrows():
-                st.markdown(f"- **{r['feature']}**: SHAP = {r['mean_abs_shap']:.4f}")
-        with acol2:
-            st.markdown("#### 🔒 Non-Actionable Factors")
-            st.markdown("*Inherent to the case:*")
-            for _, r in imp[~imp['actionable']].head(10).iterrows():
-                st.markdown(f"- **{r['feature']}**: SHAP = {r['mean_abs_shap']:.4f}")
-
-    if shap_values is not None and X_shap is not None:
-        st.markdown("---")
-        st.markdown("## 🐝 SHAP Summary (Beeswarm)")
-        try:
-            import matplotlib
-            matplotlib.use('Agg')
-            import matplotlib.pyplot as plt
-            import shap as shap_lib
-
-            fig_shap, ax = plt.subplots(figsize=(10, 8))
-            shap_lib.summary_plot(shap_values.values, X_shap, feature_names=FEATURE_COLS, show=False, max_display=15)
-            plt.tight_layout()
-            st.pyplot(fig_shap)
-            plt.close()
-
-            st.markdown("---")
-            st.markdown("## 🔬 Individual Case Waterfall")
-            case_idx = st.slider("Select case index", 0, len(X_shap) - 1, 0)
-            fig_wf, ax_wf = plt.subplots(figsize=(10, 6))
-            shap_lib.waterfall_plot(shap_values[case_idx], max_display=12, show=False)
-            plt.tight_layout()
-            st.pyplot(fig_wf)
-            plt.close()
-        except Exception as e:
-            st.warning(f"SHAP visualization error: {e}")
-
-    if shap_importance is None:
-        st.warning("⚠️ SHAP data not found. Run training pipeline first.")
-
-
-# ============================================================
-# PAGE 8: COURT COMPARISON (NEW)
-# ============================================================
-elif page == "📋 Court Comparison":
-    st.markdown("# 📋 Court Comparison")
-    st.markdown("Compare 2–4 courts side by side on key performance metrics.")
-    st.markdown("---")
-
-    n_courts = st.slider("Number of courts to compare", 2, 4, 2)
-    court_selections = []
-    cols = st.columns(n_courts)
-
-    for i in range(n_courts):
-        with cols[i]:
-            st.markdown(f"**Court {i+1}**")
-            hier = load_court_hierarchy()
-            states = hier.get("states", {})
-            state_opts = {v: k for k, v in sorted(states.items(), key=lambda x: x[1])}
-            sn = st.selectbox("State", sorted(state_opts.keys()), key=f"cmp_s{i}")
-            sc = int(state_opts[sn])
-
-            dd = hier.get("districts", {}).get(state_opts[sn], {})
-            d_opts = {v if v else f"Dist {k}": k for k, v in sorted(dd.items(), key=lambda x: x[1])}
-            dn = st.selectbox("District", sorted(d_opts.keys()), key=f"cmp_d{i}")
-            dc = int(d_opts[dn])
-
-            cd = hier.get("courts", {}).get(state_opts[sn], {}).get(d_opts[dn], {})
-            c_opts = {f"{v} (#{k})" if v else f"Court #{k}": k for k, v in sorted(cd.items())}
-            if c_opts:
-                cl = st.selectbox("Court", list(c_opts.keys()), key=f"cmp_c{i}")
-                cn = c_opts[cl]
-                court_selections.append({"label": f"{sn} - {dn} #{cn}", "sc": sc, "dc": dc, "cn": cn})
-            else:
-                st.info("No courts")
-
-    if len(court_selections) >= 2 and st.button("🔍 Compare Courts", type="primary"):
-        # Gather data
-        comparison_rows = []
-        for sel in court_selections:
-            data = get_court_data(sel["sc"], sel["dc"], sel["cn"])
-            if data is not None:
-                comparison_rows.append({
-                    "Court": sel["label"],
-                    "Total Cases": int(data["total_cases"]),
-                    "Pending": int(data["pending_count"]),
-                    "Delay Rate": data["delay_rate"],
-                    "Clearance Ratio": data["clearance_ratio"],
-                    "Avg Duration (mo)": data["avg_duration_months"],
-                    "Pending Load": data["pending_load"],
-                    "Monthly Filings": data["avg_monthly_filings"],
-                })
-
-        if comparison_rows:
-            comp_df = pd.DataFrame(comparison_rows)
-            st.markdown("### 📊 Metrics Comparison Table")
-            st.dataframe(comp_df.style.format({
-                "Delay Rate": "{:.1%}", "Clearance Ratio": "{:.3f}",
-                "Avg Duration (mo)": "{:.1f}", "Pending Load": "{:.2f}",
-                "Monthly Filings": "{:.0f}"
-            }), use_container_width=True)
-
-            # Radar chart
-            st.markdown("### 🕸️ Performance Radar")
-            radar_metrics = ["Delay Rate", "Clearance Ratio", "Avg Duration (mo)", "Pending Load"]
-            # Normalize to 0-1 for radar
-            norm_df = comp_df[radar_metrics].copy()
-            for col in radar_metrics:
-                col_max = norm_df[col].max()
-                col_min = norm_df[col].min()
-                rng = col_max - col_min if col_max != col_min else 1
-                norm_df[col] = (norm_df[col] - col_min) / rng
-
-            fig = go.Figure()
-            colors = ['#3498db', '#e74c3c', '#27ae60', '#f39c12']
-            for i, row in norm_df.iterrows():
-                vals = row.tolist() + [row.tolist()[0]]  # close the polygon
-                cats = radar_metrics + [radar_metrics[0]]
-                fig.add_trace(go.Scatterpolar(
-                    r=vals, theta=cats, fill='toself', name=comp_df.iloc[i]["Court"],
-                    line_color=colors[i % len(colors)], opacity=0.6))
-            fig.update_layout(polar=dict(radialaxis=dict(visible=True, range=[0, 1])),
-                              showlegend=True, height=500, title="Normalized Performance Comparison")
-            st.plotly_chart(fig, use_container_width=True)
-
-            # Yearly trends overlay
-            st.markdown("### 📈 Yearly Filing Trends Overlay")
-            fig_trend = go.Figure()
-            for i, sel in enumerate(court_selections):
-                yd = get_court_yearly_data(sel["sc"], sel["dc"], sel["cn"])
-                if not yd.empty:
-                    fig_trend.add_trace(go.Scatter(
-                        x=yd["filing_year"], y=yd["filings_count"], mode='lines+markers',
-                        name=sel["label"], line=dict(color=colors[i % len(colors)], width=2)))
-            fig_trend.update_layout(xaxis_title="Year", yaxis_title="Cases Filed",
-                                    height=400, title="Filing Volume Comparison")
-            st.plotly_chart(fig_trend, use_container_width=True)
-        else:
-            st.warning("Could not load data for the selected courts.")
+        st.info("Select a specific court to manage resources.")
 
 
 # ============================================================
 # FOOTER
-# ============================================================
-st.sidebar.markdown("---")
-st.sidebar.markdown("**JUSTICE-RX** v2.0")
-st.sidebar.markdown("BTech CSE Data Science Project")
-st.sidebar.caption("⚠️ For academic use only.")
-st.sidebar.caption("Does not predict verdicts, guilt, or bail.")
-st.sidebar.caption("Administrative delay analysis only.")
-st.sidebar.caption("Data: DDL eCourts (2010-2018)")
+st.sidebar.caption("Maharashtra · Pune district")

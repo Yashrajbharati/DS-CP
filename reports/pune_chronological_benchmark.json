@@ -1,0 +1,7 @@
+{
+  "training_cases": 75252,
+  "test_cases": 16585,
+  "eligible_resolved_test": 19136,
+  "baseline_mae_months": 2.313722919044448,
+  "lightgbm_mae_months": 2.3315093590639866
+}

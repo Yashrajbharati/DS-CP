@@ -299,6 +299,19 @@ def save_court_yearly_stats(cy_acc):
 
 
 # ── Main ────────────────────────────────────────────────────
+def save_pune_evidence():
+    """Compute the exact historical comparison separately from the trained model inputs."""
+    filters = [("state_code", "=", 1), ("dist_code", "=", 25),
+               ("court_no", "in", [1, 2]), ("is_resolved", "=", True)]
+    cols = ["court_no", "type_name", "duration_months", "is_delayed"]
+    cases = pd.concat([pd.read_parquet(SPLITS_DIR / f"{split}.parquet", columns=cols, filters=filters)
+                       for split in ("train", "val", "test")]).dropna(subset=["duration_months", "is_delayed"])
+    result = cases.groupby(["court_no", "type_name"]).agg(
+        resolved=("duration_months", "count"), median_months=("duration_months", "median"),
+        delayed=("is_delayed", "sum"))
+    result.to_csv(OUT_DIR.parent / "pune_historical_evidence.csv")
+
+
 if __name__ == "__main__":
     build_hierarchy()
     build_type_lookup()
@@ -306,6 +319,7 @@ if __name__ == "__main__":
     cs = save_court_stats(court_acc)
     cts = save_court_type_stats(ct_acc)
     cys = save_court_yearly_stats(cy_acc)
+    save_pune_evidence()
     print("\n=== SUMMARY ===")
     print(f"Courts:      {len(cs)}")
     print(f"Court×Type:  {len(cts)}")

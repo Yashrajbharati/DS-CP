@@ -27,10 +27,7 @@ data/splits/*
 !data/splits/.gitkeep
 
 # Models (too large for git)
-models/*.pkl
-models/*.cbm
-models/*.lgb
-models/*.xgb
+
 
 # OS
 .DS_Store
@@ -44,3 +41,10 @@ build/
 
 
 catboost_info/
+
+# Local operational database
+
+
+!frontend/dist/
+!frontend/dist/**
+frontend/node_modules/

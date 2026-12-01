@@ -37,6 +37,9 @@ plotly>=5.18.0
 
 # --- Dashboard ---
 streamlit>=1.30.0
+pypdf>=5.0
+pypdfium2>=4.30
+pytesseract>=0.3.13
 
 # --- Utilities ---
 tqdm>=4.66.0
